@@ -102,6 +102,7 @@ extern void set_fd_map_address( struct fd *fd, client_ptr_t addr, mem_size_t siz
 extern int is_same_file_fd( struct fd *fd1, struct fd *fd2 );
 extern int is_fd_removable( struct fd *fd );
 extern int check_fd_events( struct fd *fd, int events );
+#define POLL_EDGE_READ 0x10000000  /* edge-triggered POLLIN flag for set_fd_events */
 extern void set_fd_events( struct fd *fd, int events );
 extern obj_handle_t lock_fd( struct fd *fd, file_pos_t offset, file_pos_t count, int shared, int wait );
 extern void unlock_fd( struct fd *fd, file_pos_t offset, file_pos_t count );

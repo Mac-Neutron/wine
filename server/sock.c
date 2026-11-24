@@ -250,6 +250,7 @@ struct sock
      * both pending_events and reported_events (as we should only ever report
      * any event once until it is reset.) */
     unsigned int        reported_events;
+    int                 read_avail;  /* bytes readable when AFD_POLL_READ was reported/queried */
     unsigned short      proto;       /* socket protocol */
     unsigned short      type;        /* socket type */
     unsigned short      family;      /* socket family */
@@ -1327,12 +1328,29 @@ static int sock_dispatch_asyncs( struct sock *sock, int event, int error )
     return event;
 }
 
+static int sock_get_read_avail( struct sock *sock )
+{
+#ifdef FIONREAD
+    int unix_fd = get_unix_fd( sock->fd );
+    int avail = 0;
+
+    if (unix_fd == -1 || ioctl( unix_fd, FIONREAD, &avail ) == -1 || avail < 0)
+        return 0;
+    return avail;
+#else
+    return 0;
+#endif
+}
+
 static void post_socket_event( struct sock *sock, enum afd_poll_bit event_bit )
 {
     unsigned int event = (1 << event_bit);
 
     if (!(sock->reported_events & event))
     {
+        if (event_bit == AFD_POLL_BIT_READ && sock->type == WS_SOCK_STREAM)
+            sock->read_avail = sock_get_read_avail( sock );
+
         sock->pending_events |= event;
         sock->reported_events |= event;
 
@@ -1457,6 +1475,17 @@ static void sock_poll_event( struct fd *fd, int event )
                     sock->errors[AFD_POLL_BIT_HUP] = error;
                     if ( debug_level )
                         fprintf( stderr, "recv error on socket %p: %d\n", sock, errno );
+                }
+            }
+            else if ((sock->reported_events & AFD_POLL_READ) &&
+                     !(sock->pending_events & AFD_POLL_READ) &&
+                     (sock->mask & AFD_POLL_READ) && sock->event)
+            {
+                int avail = sock_get_read_avail( sock );
+                if (avail > sock->read_avail)
+                {
+                    sock->read_avail = avail;
+                    sock->reported_events &= ~AFD_POLL_READ;
                 }
             }
         }
@@ -1626,6 +1655,14 @@ static int sock_get_poll_events( struct fd *fd )
             ev |= POLLOUT;
         }
 
+        if (!ev && sock->state == SOCK_CONNECTED && sock->type == WS_SOCK_STREAM && !sock->hangup &&
+            !async_queued( &sock->read_q ) && !sock->accept_recv_req &&
+            (sock->mask & AFD_POLL_READ) && (sock->reported_events & AFD_POLL_READ) &&
+            !(sock->pending_events & AFD_POLL_READ) && sock->event)
+        {
+            ev = POLLIN | POLL_EDGE_READ;
+        }
+
         break;
     }
 
@@ -1668,6 +1705,21 @@ static void sock_reselect_async( struct fd *fd, struct async_queue *queue )
     {
         shutdown( get_unix_fd( sock->fd ), SHUT_WR );
         sock->wr_shutdown_pending = 0;
+    }
+
+    if (queue == &sock->read_q && !async_queued( &sock->read_q ) && sock->type && get_unix_fd( sock->fd ) != -1)
+    {
+        int poll_ev = sock_get_poll_events( sock->fd );
+
+        if (poll_ev > 0 && !(poll_ev & POLL_EDGE_READ) && (poll_ev & (POLLIN | POLLPRI)))
+        {
+            int revents = check_fd_events( sock->fd, poll_ev & (POLLIN | POLLPRI) );
+            if (revents)
+            {
+                sock_poll_event( sock->fd, revents );
+                return;
+            }
+        }
     }
 
     /* Don't reselect the ifchange queue; we always ask for POLLIN.
@@ -1768,6 +1820,7 @@ static struct sock *create_socket(void)
     sock->mask    = 0;
     sock->pending_events = 0;
     sock->reported_events = 0;
+    sock->read_avail = 0;
     sock->proto   = 0;
     sock->type    = 0;
     sock->family  = 0;
@@ -2171,6 +2224,7 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
     acceptsock->bound = 1;
     acceptsock->pending_events = 0;
     acceptsock->reported_events = 0;
+    acceptsock->read_avail = 0;
     acceptsock->proto   = sock->proto;
     acceptsock->type    = sock->type;
     acceptsock->family  = sock->family;
@@ -2998,6 +3052,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         {
             sock->pending_events = 0;
             sock->reported_events = 0;
+            sock->read_avail = 0;
         }
         sock->event = NULL;
         sock->mask = params->mask;
@@ -3969,6 +4024,7 @@ DECL_HANDLER(recv_socket)
 
     sock->pending_events &= ~(req->oob ? AFD_POLL_OOB : AFD_POLL_READ);
     sock->reported_events &= ~(req->oob ? AFD_POLL_OOB : AFD_POLL_READ);
+    if (!req->oob) sock->read_avail = 0;
 
     if ((async = create_request_async( fd, &req->async, 0 )))
     {
@@ -4144,6 +4200,8 @@ DECL_HANDLER(socket_get_events)
         status[i] = sock_get_ntstatus( sock->errors[i] );
 
     sock->pending_events &= ~sock->mask;
+    if ((sock->reported_events & AFD_POLL_READ) && (sock->mask & AFD_POLL_READ) && sock->type == WS_SOCK_STREAM)
+        sock->read_avail = sock_get_read_avail( sock );
     sock_reselect( sock );
 
     if (event)

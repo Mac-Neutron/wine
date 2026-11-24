@@ -154,6 +154,7 @@ struct fd
     unsigned int         no_fd_status;/* status to return when unix_fd is -1 */
     unsigned int         cacheable :1;/* can the fd be cached on the client side? */
     unsigned int         fs_locks :1; /* can we use filesystem locks for this fd? */
+    unsigned int         poll_edge :1;/* is POLLIN currently edge-triggered? */
     int                  poll_index;  /* index of fd in poll array */
     struct async_queue   read_q;      /* async readers of this fd */
     struct async_queue   write_q;     /* async writers of this fd */
@@ -475,7 +476,7 @@ static inline void init_epoll(void)
 }
 
 /* set the events that epoll waits for on this fd; helper for set_fd_events */
-static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
+static inline void set_fd_epoll_events( struct fd *fd, int user, int events, int edge )
 {
     struct epoll_event ev;
     int ctl;
@@ -493,11 +494,11 @@ static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
     }
     else
     {
-        if (pollfd[user].events == events) return;  /* nothing to do */
+        if (pollfd[user].events == events && fd->poll_edge == edge) return;  /* nothing to do */
         ctl = EPOLL_CTL_MOD;
     }
 
-    ev.events = events;
+    ev.events = (events == -1) ? 0 : ((unsigned int)events | (edge ? EPOLLET : 0));
     memset(&ev.data, 0, sizeof(ev.data));
     ev.data.u32 = user;
 
@@ -584,7 +585,7 @@ static inline void init_epoll(void)
     kqueue_fd = kqueue();
 }
 
-static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
+static inline void set_fd_epoll_events( struct fd *fd, int user, int events, int edge )
 {
     struct kevent ev[2];
 
@@ -599,16 +600,17 @@ static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
         ev[0].flags |= EV_DELETE;
         ev[1].flags |= EV_DELETE;
     }
-    else if (pollfd[user].fd == -1)
-    {
-        ev[0].flags |= EV_ADD | ((events & POLLIN) ? EV_ENABLE : EV_DISABLE);
-        ev[1].flags |= EV_ADD | ((events & POLLOUT) ? EV_ENABLE : EV_DISABLE);
-    }
     else
     {
-        if (pollfd[user].events == events) return;  /* nothing to do */
-        ev[0].flags |= (events & POLLIN) ? EV_ENABLE : EV_DISABLE;
-        ev[1].flags |= (events & POLLOUT) ? EV_ENABLE : EV_DISABLE;
+        if (pollfd[user].fd != -1 && pollfd[user].events == events && fd->poll_edge == edge)
+            return;  /* nothing to do */
+
+        if (pollfd[user].fd == -1 || fd->poll_edge != edge)
+            ev[0].flags |= EV_ADD | ((events & POLLIN) ? (EV_ENABLE | (edge ? EV_CLEAR : 0)) : EV_DISABLE);
+        else
+            ev[0].flags |= (events & POLLIN) ? EV_ENABLE : EV_DISABLE;
+
+        ev[1].flags |= ((pollfd[user].fd == -1) ? EV_ADD : 0) | ((events & POLLOUT) ? EV_ENABLE : EV_DISABLE);
     }
 
     if (kevent( kqueue_fd, ev, 2, NULL, 0, NULL ) == -1)
@@ -689,7 +691,7 @@ static inline void init_epoll(void)
     port_fd = port_create();
 }
 
-static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
+static inline void set_fd_epoll_events( struct fd *fd, int user, int events, int edge )
 {
     int ret;
 
@@ -776,7 +778,7 @@ static inline void main_loop_epoll(void)
 #else /* HAVE_KQUEUE */
 
 static inline void init_epoll(void) { }
-static inline void set_fd_epoll_events( struct fd *fd, int user, int events ) { }
+static inline void set_fd_epoll_events( struct fd *fd, int user, int events, int edge ) { }
 static inline void remove_epoll_user( struct fd *fd, int user ) { }
 static inline void main_loop_epoll(void) { }
 
@@ -830,6 +832,7 @@ static void remove_poll_user( struct fd *fd, int user )
     assert( poll_users[user] == fd );
 
     remove_epoll_user( fd, user );
+    fd->poll_edge = 0;
     pollfd[user].fd = -1;
     pollfd[user].events = 0;
     pollfd[user].revents = 0;
@@ -1609,20 +1612,31 @@ static unsigned int check_sharing( struct fd *fd, unsigned int access, unsigned 
 void set_fd_events( struct fd *fd, int events )
 {
     int user = fd->poll_index;
+    int edge = (events != -1 && (events & POLL_EDGE_READ)) ? 1 : 0;
+    int poll_ev = (events == -1) ? -1 : (events & ~POLL_EDGE_READ);
     assert( poll_users[user] == fd );
 
-    set_fd_epoll_events( fd, user, events );
+    set_fd_epoll_events( fd, user, poll_ev, edge );
 
-    if (events == -1)  /* stop waiting on this fd completely */
+    if (poll_ev == -1)  /* stop waiting on this fd completely */
     {
+        fd->poll_edge = 0;
         pollfd[user].fd = -1;
         pollfd[user].events = POLLERR;
         pollfd[user].revents = 0;
     }
     else
     {
+        fd->poll_edge = edge;
         pollfd[user].fd = fd->unix_fd;
-        pollfd[user].events = events;
+#ifdef USE_EPOLL
+        if (edge && epoll_fd == -1) poll_ev &= ~POLLIN;
+#elif defined(HAVE_KQUEUE)
+        if (edge && kqueue_fd == -1) poll_ev &= ~POLLIN;
+#else
+        if (edge) poll_ev &= ~POLLIN;
+#endif
+        pollfd[user].events = poll_ev;
     }
 }
 
@@ -1677,6 +1691,7 @@ static struct fd *alloc_fd_object(void)
     fd->nt_namelen = 0;
     fd->cacheable  = 0;
     fd->fs_locks   = 1;
+    fd->poll_edge  = 0;
     fd->poll_index = -1;
     fd->completion = NULL;
     fd->comp_flags = 0;
@@ -1719,6 +1734,7 @@ struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *use
     fd->unix_fd    = -1;
     fd->cacheable  = 0;
     fd->fs_locks   = 0;
+    fd->poll_edge  = 0;
     fd->poll_index = -1;
     fd->completion = NULL;
     fd->comp_flags = 0;
