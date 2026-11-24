@@ -597,13 +597,28 @@ static void test_Win32_Service( IWbemServices *services )
     out = NULL;
     hr = IWbemServices_ExecMethod( services, path, method, 0, NULL, in, &out, NULL );
     ok( hr == S_OK, "got %#lx\n", hr );
+
+    VariantInit( &retval );
+    hr = IWbemClassObject_Get( out, L"ReturnValue", 0, &retval, NULL, NULL );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( !V_I4(&retval) || V_I4(&retval) == 2, "got %ld\n", V_I4(&retval) );
+
+    V_VT( &var ) = VT_BSTR;
+    V_BSTR( &var ) = SysAllocString( L"Auto" );
+    hr = IWbemClassObject_Put( in, L"StartMode", 0, &var, 0 );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    VariantClear( &var );
+
+    out = NULL;
+    hr = IWbemServices_ExecMethod( services, path, method, 0, NULL, in, &out, NULL );
+    ok( hr == S_OK, "got %#lx\n", hr );
     SysFreeString( method );
     SysFreeString( path );
 
     VariantInit( &retval );
     hr = IWbemClassObject_Get( out, L"ReturnValue", 0, &retval, NULL, NULL );
     ok( hr == S_OK, "got %#lx\n", hr );
-    ok( !V_I4(&retval) || V_I4(&retval) == 2, "got %ld\n", V_I4(&retval) );
+    ok( V_I4(&retval) == 21, "got %ld\n", V_I4(&retval) );
 
     IWbemClassObject_Release( out );
     IWbemClassObject_Release( sig_in );
@@ -845,6 +860,26 @@ static void test_Win32_Process( IWbemServices *services, BOOL use_full_path )
     refcount = IWbemClassObject_Release( sig_out );
     ok( !refcount, "got unexpected refcount %lu\n", refcount );
 
+    out = NULL;
+    method = SysAllocString( L"GetOwnerSid" );
+    class = SysAllocStringLen( NULL, full_path_len + ARRAY_SIZE( L"Win32_Process.Handle=\"%u\"" ) + 10 );
+    memcpy( class, full_path, full_path_len * sizeof(WCHAR) );
+    wsprintfW( class + full_path_len, L"Win32_Process.Handle=\"%u\"", GetCurrentProcessId() );
+    hr = IWbemServices_ExecMethod( services, class, method, 0, NULL, NULL, &out, NULL );
+    ok( hr == S_OK, "failed to execute method %#lx\n", hr );
+    SysFreeString( method );
+
+    type = 0xdeadbeef;
+    VariantInit( &retval );
+    hr = IWbemClassObject_Get( out, L"ReturnValue", 0, &retval, &type, NULL );
+    ok( hr == S_OK, "failed to get return value %#lx\n", hr );
+    ok( V_VT( &retval ) == VT_I4, "unexpected variant type 0x%x\n", V_VT( &retval ) );
+    ok( !V_I4( &retval ), "unexpected error %ld\n", V_I4( &retval ) );
+    ok( type == CIM_UINT32, "unexpected type %#lx\n", type );
+
+    check_property( out, L"Sid", VT_BSTR, CIM_STRING );
+    IWbemClassObject_Release( out );
+
     sig_in = (void*)0xdeadbeef;
     hr = IWbemClassObject_GetMethod( process, L"getowner", 0, &sig_in, NULL );
     ok( hr == S_OK, "failed to get GetOwner method %#lx\n", hr );
@@ -853,7 +888,6 @@ static void test_Win32_Process( IWbemServices *services, BOOL use_full_path )
 
     out = NULL;
     method = SysAllocString( L"GetOwner" );
-    class = SysAllocStringLen( NULL, full_path_len + ARRAY_SIZE( L"Win32_Process.Handle=\"%u\"" ) + 10 );
     memcpy( class, full_path, full_path_len * sizeof(WCHAR) );
     wsprintfW( class + full_path_len, L"Win32_Process.Handle=\"%u\"", GetCurrentProcessId() );
     hr = IWbemServices_ExecMethod( services, class, method, 0, NULL, NULL, &out, NULL );
@@ -1909,6 +1943,7 @@ static void test_Win32_Processor( IWbemServices *services )
         check_property_nullable( obj, L"Name", VT_BSTR, CIM_STRING );
         check_property_nullable( obj, L"ProcessorId", VT_BSTR, CIM_STRING );
         check_property_nullable( obj, L"Revision", VT_I4, CIM_UINT16 );
+        check_property( obj, L"Status", VT_BSTR, CIM_STRING );
         check_property( obj, L"Version", VT_BSTR, CIM_STRING );
 
         type = 0xdeadbeef;

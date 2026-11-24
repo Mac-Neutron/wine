@@ -1660,6 +1660,38 @@ done:
     DestroyWindow(window);
 }
 
+static void test_clear_oversized_viewport(void)
+{
+    struct d3d9_test_context context;
+    D3DVIEWPORT9 viewport = {0, 0, 0, 0, 0.0f, 1.0f};
+    D3DSURFACE_DESC desc;
+    D3DRECT rect = {0};
+    DWORD color;
+    HRESULT hr;
+
+    if (!init_test_context(&context))
+        return;
+    hr = IDirect3DSurface9_GetDesc(context.backbuffer, &desc);
+    ok(hr == D3D_OK, "Failed to get backbuffer description, hr %#lx.\n", hr);
+    viewport.Width = 2 * desc.Width;
+    viewport.Height = 2 * desc.Height;
+    hr = IDirect3DDevice9_SetViewport(context.device, &viewport);
+    ok(hr == D3D_OK, "Failed to set viewport, hr %#lx.\n", hr);
+
+    hr = IDirect3DDevice9_Clear(context.device, 0, NULL, D3DCLEAR_TARGET, 0xffff0000, 0.0f, 0);
+    ok(hr == D3D_OK, "Failed to clear backbuffer, hr %#lx.\n", hr);
+    rect.x2 = desc.Width;
+    rect.y2 = desc.Height / 2;
+    hr = IDirect3DDevice9_Clear(context.device, 1, &rect, D3DCLEAR_TARGET, 0xff0000ff, 0.0f, 0);
+    ok(hr == D3D_OK, "Failed to clear rectangle, hr %#lx.\n", hr);
+
+    color = getPixelColor(context.device, desc.Width / 2, desc.Height / 4);
+    ok(color == 0x0000ff, "Got unexpected color %#lx inside the rectangle.\n", color);
+    color = getPixelColor(context.device, desc.Width / 2, 3 * desc.Height / 4);
+    ok(color == 0xff0000, "Got unexpected color %#lx outside the rectangle.\n", color);
+    release_test_context(&context);
+}
+
 static void color_fill_test(void)
 {
     unsigned int fill_color, color, fill_a, expected_a;
@@ -27512,6 +27544,142 @@ static void test_managed_reset(void)
     release_test_context(&context);
 }
 
+static void test_managed_evict(void)
+{
+    IDirect3DTexture9 *texture, *texture2;
+    struct d3d9_test_context context;
+    IDirect3DDevice9 *device;
+    HRESULT hr;
+
+    if (!init_test_context(&context))
+        return;
+    device = context.device;
+
+    hr = IDirect3DDevice9_CreateTexture(device, 256, 256, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, NULL);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    fill_texture(texture, 0x0000ff00, 0);
+
+    draw_textured_quad(&context, texture);
+    check_rt_color(context.backbuffer, 0x0000ff00);
+
+    /* The second texture may reuse the evicted texture's memory, which
+     * catches views that still refer to the evicted image. */
+    hr = IDirect3DDevice9_EvictManagedResources(device);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+    hr = IDirect3DDevice9_CreateTexture(device, 256, 256, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture2, NULL);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    fill_texture(texture2, 0x00ff0000, 0);
+    draw_textured_quad(&context, texture2);
+    check_rt_color(context.backbuffer, 0x00ff0000);
+
+    fill_texture(texture, 0x000000ff, 0);
+    draw_textured_quad(&context, texture);
+    check_rt_color(context.backbuffer, 0x000000ff);
+
+    IDirect3DTexture9_Release(texture2);
+    IDirect3DTexture9_Release(texture);
+    release_test_context(&context);
+}
+
+static void test_shader_reset(void)
+{
+    static const struct vec4 colours[] = {{0.0f, 1.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f, 1.0f}};
+    static const unsigned int expected[] = {0x0000ff00, 0x000000ff};
+    struct d3d9_test_context context;
+    IDirect3DVertexShader9 *vs;
+    IDirect3DPixelShader9 *ps;
+    IDirect3DDevice9 *device;
+    D3DCAPS9 caps;
+    unsigned int i;
+    HRESULT hr;
+
+    static const DWORD vs_code[] =
+    {
+        0xfffe0200,                                         /* vs_2_0               */
+        0x0200001f, 0x80000000, 0x900f0000,                 /* dcl_position v0      */
+        0x0200001f, 0x8000000a, 0x900f0001,                 /* dcl_color0 v1        */
+        0x02000001, 0xc00f0000, 0x90e40000,                 /* mov oPos, v0         */
+        0x02000001, 0xd00f0000, 0x90e40001,                 /* mov oD0, v1          */
+        0x0000ffff                                          /* end                  */
+    };
+    static const DWORD ps_code[] =
+    {
+        0xffff0101,                                         /* ps_1_1               */
+        0x00000001, 0x800f0000, 0xa0e40000,                 /* mov r0, c0           */
+        0x0000ffff                                          /* end                  */
+    };
+    static const struct
+    {
+        struct vec3 position;
+        DWORD diffuse;
+    }
+    quad[] =
+    {
+        {{-1.0f, -1.0f, 0.0f}, 0xff00ff00},
+        {{-1.0f,  1.0f, 0.0f}, 0xff00ff00},
+        {{ 1.0f, -1.0f, 0.0f}, 0xff00ff00},
+        {{ 1.0f,  1.0f, 0.0f}, 0xff00ff00},
+    };
+
+    if (!init_test_context(&context))
+        return;
+    device = context.device;
+
+    hr = IDirect3DDevice9_GetDeviceCaps(device, &caps);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    if (caps.VertexShaderVersion < D3DVS_VERSION(2, 0) || caps.PixelShaderVersion < D3DPS_VERSION(1, 1))
+    {
+        skip("No vs_2_0 or ps_1_1 support, skipping tests.\n");
+        release_test_context(&context);
+        return;
+    }
+
+    hr = IDirect3DDevice9_CreateVertexShader(device, vs_code, &vs);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IDirect3DDevice9_CreatePixelShader(device, ps_code, &ps);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+    /* Shaders survive a device reset, and should still be usable afterwards,
+     * including with new constants. */
+    for (i = 0; i < 2; ++i)
+    {
+        if (i)
+        {
+            hr = reset_device(&context);
+            ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        }
+
+        hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xffff0000, 0.0f, 0);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_SetRenderState(device, D3DRS_ZENABLE, FALSE);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ | D3DFVF_DIFFUSE);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_SetVertexShader(device, vs);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_SetPixelShader(device, ps);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_SetPixelShaderConstantF(device, 0, &colours[i].x, 1);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+        hr = IDirect3DDevice9_BeginScene(device);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(*quad));
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_EndScene(device);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+        check_rt_color(context.backbuffer, expected[i]);
+    }
+
+    IDirect3DVertexShader9_Release(vs);
+    IDirect3DPixelShader9_Release(ps);
+    release_test_context(&context);
+}
+
 static void test_managed_generate_mipmap(void)
 {
     struct d3d9_test_context context;
@@ -29247,6 +29415,133 @@ static void test_blit_format_conversion(void)
     release_test_context(&context);
 }
 
+static void test_map_partial_range(void)
+{
+    /* Applications are not required to confine their writes to the range they
+     * locked. Native uploads the whole buffer, except for managed buffers,
+     * where only the locked range is uploaded. Pure Pinball locks four bytes
+     * of a vertex buffer and writes all of it. */
+    static const struct
+    {
+        struct vec4 position;
+        D3DCOLOR diffuse;
+    }
+    red_quad[] =
+    {
+        {{  0.0f,   0.0f, 0.0f, 1.0f}, 0xffff0000},
+        {{640.0f,   0.0f, 0.0f, 1.0f}, 0xffff0000},
+        {{  0.0f, 480.0f, 0.0f, 1.0f}, 0xffff0000},
+        {{640.0f, 480.0f, 0.0f, 1.0f}, 0xffff0000},
+    },
+    green_quad[] =
+    {
+        {{  0.0f,   0.0f, 0.0f, 1.0f}, 0xff00ff00},
+        {{640.0f,   0.0f, 0.0f, 1.0f}, 0xff00ff00},
+        {{  0.0f, 480.0f, 0.0f, 1.0f}, 0xff00ff00},
+        {{640.0f, 480.0f, 0.0f, 1.0f}, 0xff00ff00},
+    };
+    static const struct
+    {
+        DWORD usage;
+        D3DPOOL pool;
+        unsigned int offset;
+        DWORD flags;
+        unsigned int expected_color;
+    }
+    tests[] =
+    {
+        {0,                                      D3DPOOL_DEFAULT,   0,  0,                   0x0000ff00},
+        {0,                                      D3DPOOL_DEFAULT,   20, 0,                   0x0000ff00},
+        {0,                                      D3DPOOL_DEFAULT,   0,  D3DLOCK_NOOVERWRITE, 0x0000ff00},
+        {D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,  D3DPOOL_DEFAULT,   0,  0,                   0x0000ff00},
+        {D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,  D3DPOOL_DEFAULT,   0,  D3DLOCK_NOOVERWRITE, 0x0000ff00},
+        {D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,  D3DPOOL_DEFAULT,   20, D3DLOCK_NOOVERWRITE, 0x0000ff00},
+        {D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,  D3DPOOL_DEFAULT,   0,  D3DLOCK_DISCARD,     0x0000ff00},
+        {0,                                      D3DPOOL_MANAGED,   0,  0,                   0x00ff0000},
+        {0,                                      D3DPOOL_MANAGED,   20, 0,                   0x00ff0000},
+        {0,                                      D3DPOOL_SYSTEMMEM, 0,  0,                   0x0000ff00},
+        {0,                                      D3DPOOL_SYSTEMMEM, 20, 0,                   0x0000ff00},
+        {D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,  D3DPOOL_SYSTEMMEM, 0,  0,                   0x0000ff00},
+        {D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,  D3DPOOL_SYSTEMMEM, 0,  D3DLOCK_NOOVERWRITE, 0x0000ff00},
+    };
+    struct d3d9_test_context context;
+    IDirect3DVertexBuffer9 *buffer;
+    IDirect3DDevice9 *device;
+    unsigned int color, i;
+    void *data;
+    HRESULT hr;
+
+    if (!init_test_context(&context))
+        return;
+    device = context.device;
+
+    hr = IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+    hr = IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+    ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+    hr = IDirect3DDevice9_SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
+    ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("Test %u", i);
+
+        hr = IDirect3DDevice9_CreateVertexBuffer(device, sizeof(red_quad), tests[i].usage,
+                D3DFVF_XYZRHW | D3DFVF_DIFFUSE, tests[i].pool, &buffer, NULL);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+
+        hr = IDirect3DVertexBuffer9_Lock(buffer, 0, 0, &data,
+                tests[i].usage & D3DUSAGE_DYNAMIC ? D3DLOCK_DISCARD : 0);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        memcpy(data, red_quad, sizeof(red_quad));
+        hr = IDirect3DVertexBuffer9_Unlock(buffer);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+
+        hr = IDirect3DDevice9_SetStreamSource(device, 0, buffer, 0, sizeof(*red_quad));
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+
+        /* Draw and read back once first, so that the buffer is uploaded and
+         * the GPU is done with it. Without this the contents never leave
+         * system memory and the range passed to Lock() is irrelevant. */
+        hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xff0000ff, 1.0f, 0);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_BeginScene(device);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLESTRIP, 0, 2);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_EndScene(device);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        color = getPixelColor(device, 320, 240);
+        ok(color == 0x00ff0000, "Got unexpected color 0x%08x.\n", color);
+
+        /* Write the whole buffer while locking only four bytes of it. */
+        hr = IDirect3DVertexBuffer9_Lock(buffer, tests[i].offset, 4, &data, tests[i].flags);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        memcpy((BYTE *)data - tests[i].offset, green_quad, sizeof(green_quad));
+        hr = IDirect3DVertexBuffer9_Unlock(buffer);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+
+        hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xff0000ff, 1.0f, 0);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_BeginScene(device);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLESTRIP, 0, 2);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        hr = IDirect3DDevice9_EndScene(device);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        color = getPixelColor(device, 320, 240);
+        ok(color == tests[i].expected_color, "Got unexpected color 0x%08x.\n", color);
+
+        hr = IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+        ok(hr == D3D_OK, "Got hr %#lx.\n", hr);
+        IDirect3DVertexBuffer9_Release(buffer);
+
+        winetest_pop_context();
+    }
+
+    release_test_context(&context);
+}
+
 START_TEST(visual)
 {
     D3DADAPTER_IDENTIFIER9 identifier;
@@ -29282,6 +29577,7 @@ START_TEST(visual)
     test_specular_lighting();
     clear_test();
     test_clear_different_size_surfaces();
+    test_clear_oversized_viewport();
     color_fill_test();
     fog_test();
     test_cube_wrap();
@@ -29398,6 +29694,8 @@ START_TEST(visual)
     test_dynamic_map_synchronization();
     test_filling_convention();
     test_managed_reset();
+    test_managed_evict();
+    test_shader_reset();
     test_managed_generate_mipmap();
     test_mipmap_upload();
     test_default_diffuse();
@@ -29409,4 +29707,5 @@ START_TEST(visual)
     test_lighting_matrices();
     test_generated_texcoords();
     test_blit_format_conversion();
+    test_map_partial_range();
 }
