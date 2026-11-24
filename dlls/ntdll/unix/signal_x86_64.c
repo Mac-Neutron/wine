@@ -2871,6 +2871,21 @@ void signal_init_process( TEB *teb )
             WARN_(seh)( "could not find library containing signal restorer trampoline\n" );
             syscall_dispatch_enabled = FALSE;
         }
+        else
+        {
+            const char *eac_runtime = getenv( "PROTON_EAC_RUNTIME" );
+            /* EOS EAC 1.9.0 maps a raw Linux-syscall helper (memfd_create, getpid, ...) at >= 0x700000000000
+             * expecting Wine's SUD allow-region to cover the high Unix range, as Proton does. */
+            if (eac_runtime && *eac_runtime &&
+                libc_addr >= 0x700000000000ULL &&
+                libc_addr + libc_size > libc_addr)
+            {
+                uintptr_t end = libc_addr + libc_size;
+                if (end < 0x800000000000ULL) end = 0x800000000000ULL;
+                libc_addr = 0x700000000000ULL;
+                libc_size = end - libc_addr;
+            }
+        }
     }
 #endif
 
@@ -2880,6 +2895,30 @@ void signal_init_process( TEB *teb )
     perror("sigaction");
     exit(1);
 }
+
+
+#ifdef __linux__
+/* When EOS EAC 1.9.0 injects into wine64 before main() and hooks dlopen(), its
+ * post-dlopen hook for ntdll.so probes %gs:[0x30] -> [teb+0x60] (PEB) and
+ * branches cleanly on NULL.  Before __wine_main() runs init_syscall_frame(),
+ * %gs base is still 0, so that probe dies with SEGV_MAPERR at 0x30.  Point %gs
+ * at a zeroed bootstrap TEB (Tib.Self = &bootstrap_teb, Peb = NULL) during
+ * ntdll.so's constructor when PROTON_EAC_RUNTIME is set so the probe sees NULL
+ * until init_syscall_frame() installs the real TEB via ARCH_SET_GS. */
+static void __attribute__((constructor)) init_eac_bootstrap_gs(void)
+{
+    static TEB bootstrap_teb;
+    const char *eac_runtime = getenv( "PROTON_EAC_RUNTIME" );
+    ULONG_PTR cur_gs = 0;
+
+    if (!eac_runtime || !*eac_runtime) return;
+    if (arch_prctl( ARCH_GET_GS, &cur_gs ) == 0 && cur_gs == 0)
+    {
+        bootstrap_teb.Tib.Self = &bootstrap_teb.Tib;
+        arch_prctl( ARCH_SET_GS, &bootstrap_teb );
+    }
+}
+#endif
 
 
 /***********************************************************************
