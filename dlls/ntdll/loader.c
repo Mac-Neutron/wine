@@ -1175,10 +1175,11 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
         return TRUE;
     }
 
-    /* Valve's tier0_s64.dll and vstdlib_s64.dll aren't in the prefix: ntdll's stubs stand in, never called. The
+    /* Valve's tier0_s{,64}.dll and vstdlib_s{,64}.dll aren't in the prefix: ntdll's stubs stand in, never called. The
      * stubs and their warnings keep the real names. */
     if ((wm->ldr.Flags & LDR_DONT_CALL_DLLMAIN) &&
-        (!_stricmp( name, "tier0_s64.dll" ) || !_stricmp( name, "vstdlib_s64.dll" )))
+        (!_stricmp( name, "tier0_s64.dll" ) || !_stricmp( name, "vstdlib_s64.dll" ) ||
+         !_stricmp( name, "tier0_s.dll" )   || !_stricmp( name, "vstdlib_s.dll" )))
     {
         TRACE( "%s -> ntdll.dll\n", name );
         status = build_import_name( wm, buffer, "ntdll.dll", strlen( "ntdll.dll" ) );
@@ -2309,40 +2310,130 @@ static BOOL use_lsteamclient(void)
  */
 static ULONG setup_steamclient_trampolines( HMODULE module, HMODULE lsteamclient, ULONG *matched )
 {
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__aarch64__)
+    const SIZE_T jump_len = 12;
+#else
+    const SIZE_T jump_len = 7;
+#endif
+    const IMAGE_NT_HEADERS *nt;
     const IMAGE_EXPORT_DIRECTORY *exports;
     const DWORD *names;
     ULONG i, size, count = 0;
 
     *matched = 0;
-    if (!(exports = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &size ))) return 0;
+    if (!(nt = RtlImageNtHeader( module ))) return 0;
+    if (!(exports = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &size )) ||
+        size < sizeof(*exports))
+        return 0;
+    if (exports->AddressOfNames >= nt->OptionalHeader.SizeOfImage ||
+        exports->NumberOfNames > (nt->OptionalHeader.SizeOfImage - exports->AddressOfNames) / sizeof(DWORD) ||
+        exports->AddressOfNameOrdinals >= nt->OptionalHeader.SizeOfImage ||
+        exports->NumberOfNames > (nt->OptionalHeader.SizeOfImage - exports->AddressOfNameOrdinals) / sizeof(WORD) ||
+        exports->AddressOfFunctions >= nt->OptionalHeader.SizeOfImage ||
+        exports->NumberOfFunctions > (nt->OptionalHeader.SizeOfImage - exports->AddressOfFunctions) / sizeof(DWORD))
+        return 0;
     names = get_rva( module, exports->AddressOfNames );
     for (i = 0; i < exports->NumberOfNames; i++)
     {
-        const char *name = get_rva( module, names[i] );
-        BYTE *src = RtlFindExportedRoutineByName( module, name );
-        void *tgt = RtlFindExportedRoutineByName( lsteamclient, name ), *addr = src;
-        SIZE_T len = 12;
+        const char *name;
+        BYTE *src;
+        void *tgt, *addr;
+        SIZE_T len;
         ULONG old;
+        MEMORY_BASIC_INFORMATION mbi;
 
+        if (names[i] >= nt->OptionalHeader.SizeOfImage) continue;
+        name = get_rva( module, names[i] );
+        src = RtlFindExportedRoutineByName( module, name );
+        tgt = RtlFindExportedRoutineByName( lsteamclient, name );
         if (!src || !tgt) continue;  /* Breakpad_SteamSendMiniDump: lsteamclient.dll has none, as on Proton */
+        if (src < (BYTE *)module || (SIZE_T)(src - (BYTE *)module) + jump_len > nt->OptionalHeader.SizeOfImage)
+        {
+            WARN( "skipping out-of-bounds export %s (%p)\n", debugstr_a(name), src );
+            continue;
+        }
+        if (NtQueryVirtualMemory( NtCurrentProcess(), src, MemoryBasicInformation, &mbi, sizeof(mbi), NULL ) ||
+            mbi.State != MEM_COMMIT ||
+            src < (BYTE *)mbi.BaseAddress ||
+            (SIZE_T)(src - (BYTE *)mbi.BaseAddress) + jump_len > mbi.RegionSize ||
+            !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+        {
+            WARN( "skipping non-executable export %s (%p)\n", debugstr_a(name), src );
+            continue;
+        }
+
         (*matched)++;
+        addr = src;
+        len = jump_len;
         /* not PAGE_EXECUTE_READWRITE: FEX would keep the range as self-modifying code */
         if (NtProtectVirtualMemory( NtCurrentProcess(), &addr, &len, PAGE_READWRITE, &old ))
         {
             ERR( "can't make %s writable\n", debugstr_a(name) );
             continue;
         }
+#if defined(__x86_64__) || defined(__aarch64__)
         src[0] = 0x48; src[1] = 0xb8;  /* mov rax, tgt */
         memcpy( src + 2, &tgt, sizeof(tgt) );
         src[10] = 0xff; src[11] = 0xe0;  /* jmp rax */
+#elif defined(__i386__)
+        src[0] = 0xb8;  /* mov eax, tgt */
+        memcpy( src + 1, &tgt, sizeof(tgt) );
+        src[5] = 0xff; src[6] = 0xe0;  /* jmp eax */
+#endif
         /* back to execute: FEX runs only what is executable */
         if (NtProtectVirtualMemory( NtCurrentProcess(), &addr, &len, old, &old ))
             ERR( "can't restore the protection of %s\n", debugstr_a(name) );
-        NtFlushInstructionCache( NtCurrentProcess(), src, 12 );
+        NtFlushInstructionCache( NtCurrentProcess(), src, jump_len );
         count++;
     }
     return count;
+#else
+    *matched = 0;
+    return 0;
+#endif
 }
+
+
+#ifdef __i386__
+static void restore_steamclient_image_base( HMODULE module, HANDLE file )
+{
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)module;
+    IMAGE_NT_HEADERS32 *nt;
+    IO_STATUS_BLOCK iosb;
+    LARGE_INTEGER offset;
+    DWORD orig_image_base;
+    void *addr;
+    SIZE_T size;
+    ULONG old_prot;
+
+    if (!module || !file) return;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || (LONG)dos->e_lfanew < (LONG)sizeof(*dos)) return;
+    nt = (IMAGE_NT_HEADERS32 *)RtlImageNtHeader( module );
+    if (!nt || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) return;
+
+    offset.QuadPart = (LONGLONG)(LONG)dos->e_lfanew + offsetof( IMAGE_NT_HEADERS32, OptionalHeader.ImageBase );
+    if (NtReadFile( file, NULL, NULL, NULL, &iosb, &orig_image_base, sizeof(orig_image_base), &offset, NULL ) ||
+        iosb.Information != sizeof(orig_image_base))
+    {
+        WARN( "failed to read original ImageBase for %p\n", module );
+        return;
+    }
+    if (orig_image_base == nt->OptionalHeader.ImageBase) return;
+
+    addr = &nt->OptionalHeader.ImageBase;
+    size = sizeof(nt->OptionalHeader.ImageBase);
+    if (NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &old_prot ))
+    {
+        WARN( "failed to unprotect ImageBase for %p\n", module );
+        return;
+    }
+    TRACE( "restoring %p ImageBase %lx -> %lx\n", module,
+           (ULONG)nt->OptionalHeader.ImageBase, (ULONG)orig_image_base );
+    nt->OptionalHeader.ImageBase = orig_image_base;
+    NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, old_prot, &old_prot );
+}
+#endif
 
 
 /*************************************************************************
@@ -2382,10 +2473,11 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
 
     update_load_config( *module );
 
-    /* Valve's signed steamclient64.dll (not our builtin under that name): made lsteamclient.dll's before any of its
+    /* Valve's signed steamclient{,64}.dll (not our builtin under that name): made lsteamclient.dll's before any of its
      * code can run, and before its imports, which this flag redirects */
-    if (!is_builtin && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
-        !wcsicmp( wm->ldr.BaseDllName.Buffer, L"steamclient64.dll" ) && use_lsteamclient())
+    if (!is_builtin && use_lsteamclient() &&
+        ((nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 && !wcsicmp( wm->ldr.BaseDllName.Buffer, L"steamclient64.dll" )) ||
+         (nt->FileHeader.Machine == IMAGE_FILE_MACHINE_I386  && !wcsicmp( wm->ldr.BaseDllName.Buffer, L"steamclient.dll" ))))
     {
         static HMODULE lsteamclient;
         UNICODE_STRING name = RTL_CONSTANT_STRING( L"lsteamclient.dll" );
@@ -2403,7 +2495,33 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
             TRACE_(loaddll)( "%s: %lu exports jump to lsteamclient.dll, DllMain skipped\n",
                              debugstr_us(nt_name), count );
             wm->ldr.Flags |= LDR_DONT_CALL_DLLMAIN;
+#ifdef __i386__
+            if (nt->FileHeader.Machine == IMAGE_FILE_MACHINE_I386)
+            {
+                HANDLE file = NULL;
+                if (nt_name && nt_name->Buffer)
+                {
+                    OBJECT_ATTRIBUTES attr;
+                    IO_STATUS_BLOCK io;
+                    InitializeObjectAttributes( &attr, (UNICODE_STRING *)nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
+                    if (NtOpenFile( &file, GENERIC_READ | SYNCHRONIZE, &attr, &io,
+                                    FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE ))
+                        file = NULL;
+                }
+                restore_steamclient_image_base( *module, file );
+                if (file) NtClose( file );
+            }
+#endif
         }
+    }
+    else if (!is_builtin && use_lsteamclient() &&
+             ((nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 && !wcsicmp( wm->ldr.BaseDllName.Buffer, L"gameoverlayrenderer64.dll" )) ||
+              (nt->FileHeader.Machine == IMAGE_FILE_MACHINE_I386  && !wcsicmp( wm->ldr.BaseDllName.Buffer, L"gameoverlayrenderer.dll" ))))
+    {
+        TRACE_(loaddll)( "%s: stubbing out overlay DLL\n", debugstr_us(nt_name) );
+        flags |= LDR_DONT_RESOLVE_REFS;
+        wm->ldr.Flags |= LDR_DONT_CALL_DLLMAIN | LDR_DONT_RESOLVE_REFS;
     }
 
     /* fixup imports */

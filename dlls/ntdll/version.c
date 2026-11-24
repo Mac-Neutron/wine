@@ -213,14 +213,14 @@ static const struct { WCHAR name[12]; WINDOWS_VERSION ver; } version_names[] =
 static const RTL_OSVERSIONINFOEXW *current_version;
 
 static char wine_version[256];
+static char wine_version_override[64];
 
 /*********************************************************************
  *                  wine_get_version
  */
 const char * CDECL wine_get_version(void)
 {
-    static char spoof[] = "9.0";  /* the EAC 1.9.0 Wine module mapping's expected Wine/Proton version */
-    return spoof;
+    return wine_version_override[0] ? wine_version_override : wine_version;
 }
 
 
@@ -480,6 +480,41 @@ void version_init(void)
     WCHAR appversion[MAX_PATH+20];
 
     NtQuerySystemInformation( SystemWineVersionInformation, wine_version, sizeof(wine_version), NULL );
+
+    {
+        UNICODE_STRING override_var = RTL_CONSTANT_STRING( L"MACNEUTRON_WINE_VERSION" );
+        UNICODE_STRING eac_var = RTL_CONSTANT_STRING( L"PROTON_EAC_RUNTIME" );
+        WCHAR buf[ARRAY_SIZE(wine_version_override)];
+        UNICODE_STRING val;
+
+        wine_version_override[0] = 0;
+        val.Length = 0;
+        val.MaximumLength = sizeof(buf);
+        val.Buffer = buf;
+        if (!RtlQueryEnvironmentVariable_U( NULL, &override_var, &val ) &&
+            val.Length > 0 && val.Length / sizeof(WCHAR) < sizeof(wine_version_override))
+        {
+            SIZE_T i, len = val.Length / sizeof(WCHAR);
+            for (i = 0; i < len; i++)
+            {
+                if (buf[i] >= 0x80) break;
+                wine_version_override[i] = (char)buf[i];
+            }
+            if (i == len) wine_version_override[len] = 0;
+            else wine_version_override[0] = 0;
+        }
+        else
+        {
+            val.Length = 0;
+            val.MaximumLength = sizeof(buf);
+            val.Buffer = buf;
+            if (RtlQueryEnvironmentVariable_U( NULL, &eac_var, &val ) != STATUS_VARIABLE_NOT_FOUND &&
+                val.Length > 0)
+            {
+                strcpy( wine_version_override, "9.0" );
+            }
+        }
+    }
 
     current_version = &VersionData[WIN10];
 

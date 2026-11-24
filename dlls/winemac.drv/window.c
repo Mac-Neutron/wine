@@ -1234,6 +1234,11 @@ static void dxmt_release_win_data(struct dxmt_win_data *data)
     free(data);
 }
 
+static WineWindow *dxmt_get_cocoa_window(HWND hwnd, BOOL require_on_screen)
+{
+    return macdrv_get_cocoa_window(hwnd, !!require_on_screen);
+}
+
 /* A nextDrawable during window close can post a surface DestroyWindow has freed since, so present
  * only a surface the window still lists. DestroyWindow frees them on this thread, so a listed one
  * outlives client_surface_present. Events come for the toplevel's Cocoa window, so a child window's
@@ -1251,33 +1256,35 @@ void macdrv_client_surface_presented(HWND hwnd, const macdrv_event *event)
     if (listed) client_surface_present(client);
 }
 
+extern void OnMainThread(void *block);
+
 /* Looked up by DXMT's winemetal.so with dlsym(RTLD_DEFAULT, "macdrv_functions"); the slot
- * order is DXMT's struct macdrv_functions_t. DXMT calls slots 1, 2, 6, 7 and 8 only.
+ * order is DXMT's struct macdrv_functions_t. DXMT calls slots 1, 2, 3, 6, 7, 8 and 9.
  * ponytail: 10 slots, not D3DMetal's 24 (CrossOver d3dmetal.c); D3DMetal is x86_64 only. */
 DECLSPEC_EXPORT const struct
 {
     void *init_display_devices;
     struct dxmt_win_data *(*get_win_data)(HWND hwnd);
     void (*release_win_data)(struct dxmt_win_data *data);
-    void *get_cocoa_window;
+    WineWindow *(*get_cocoa_window)(HWND hwnd, BOOL require_on_screen);
     MTLDevice_id (*create_metal_device)(void);
     void (*release_metal_device)(MTLDevice_id device);
     WineMetalView *(*view_create_metal_view)(WineContentView *view, MTLDevice_id device);
     CAMetalLayer *(*view_get_metal_layer)(WineMetalView *view);
     void (*view_release_metal_view)(WineMetalView *view);
-    void *on_main_thread;
+    void (*on_main_thread)(void *block);
 } macdrv_functions =
 {
     NULL,
     dxmt_get_win_data,
     dxmt_release_win_data,
-    NULL,
+    dxmt_get_cocoa_window,
     macdrv_create_metal_device,
     macdrv_release_metal_device,
     macdrv_view_create_metal_view,
     macdrv_view_get_metal_layer,
     macdrv_view_release_metal_view,
-    NULL,
+    OnMainThread,
 };
 
 
