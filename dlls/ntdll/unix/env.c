@@ -38,6 +38,9 @@
 #ifdef HAVE_SYS_PRCTL_H
 # include <sys/prctl.h>
 #endif
+#ifdef __linux__
+# include <sys/syscall.h>
+#endif
 #ifdef HAVE_PWD_H
 # include <pwd.h>
 #endif
@@ -502,6 +505,16 @@ static void set_process_name( const char *name )
 # define PR_SET_NAME 15
 #endif
     prctl( PR_SET_NAME, name );
+#ifdef __linux__
+    /* EOS EAC 1.5.0 (e.g. Rogue Company) ptrace-hijacks the first syscall entry after
+     * prctl(PR_SET_NAME) to invoke dlopen(path, RTLD_LAZY) via PTRACE_SETREGSET without
+     * clearing orig_rax. In Wine 11.22+, the next syscall is getrandom(buf, len, 0),
+     * whose (rdi, rsi, rdx) ABI collides with dlopen(path, 1) and overwrites byte 0 of
+     * the injected path string with a random byte. Issue a harmless no-arg syscall
+     * immediately after PR_SET_NAME when PROTON_EAC_RUNTIME is set so the hijacked
+     * syscall cannot clobber the tracer's path buffer. */
+    if ((p = getenv( "PROTON_EAC_RUNTIME" )) && *p) syscall( __NR_getpid );
+#endif
 #endif
 }
 
