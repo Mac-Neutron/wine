@@ -26,6 +26,7 @@
 #define COBJMACROS
 
 #include "dwrite_private.h"
+#include "shlwapi.h"
 #include "unixlib.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dwrite);
@@ -1535,10 +1536,10 @@ static HRESULT WINAPI dwritefontface1_GetKerningPairAdjustments(IDWriteFontFace5
 
     TRACE("%p, %u, %p, %p.\n", iface, count, glyphs, values);
 
-    if (!(glyphs || values) || !count)
-        return E_INVALIDARG;
+    if (!count)
+        return S_OK;
 
-    if (!glyphs || count == 1)
+    if (!glyphs)
     {
         memset(values, 0, count * sizeof(*values));
         return E_INVALIDARG;
@@ -2493,9 +2494,8 @@ static HRESULT WINAPI dwritefont3_GetFontFaceReference(IDWriteFont3 *iface, IDWr
 
     TRACE("%p, %p.\n", iface, reference);
 
-    return IDWriteFactory7_CreateFontFaceReference(font->family->collection->factory, font->data->file,
-            font->data->face_index, font->data->simulations, font->data->axis, ARRAY_SIZE(font->data->axis),
-            (IDWriteFontFaceReference1 **)reference);
+    return create_fontfacereference(font->family->collection->factory, font->data->file, font->data->face_index,
+            font->data->simulations, font->data->axis, ARRAYSIZE(font->data->axis), (IDWriteFontFaceReference1 **)reference);
 }
 
 static BOOL WINAPI dwritefont3_HasCharacter(IDWriteFont3 *iface, UINT32 ch)
@@ -3085,8 +3085,8 @@ static HRESULT WINAPI dwritefontfamily1_GetFontFaceReference(IDWriteFontFamily2 
         return E_FAIL;
 
     font = family->data->fonts[index];
-    return IDWriteFactory5_CreateFontFaceReference_1((IDWriteFactory5 *)family->collection->factory,
-            font->file, font->face_index, font->simulations, reference);
+    return create_fontfacereference(family->collection->factory, font->file, font->face_index, font->simulations,
+            NULL, 0, (IDWriteFontFaceReference1 **)reference);
 }
 
 static HRESULT WINAPI dwritefontfamily2_GetMatchingFonts(IDWriteFontFamily2 *iface,
@@ -4159,6 +4159,18 @@ static void fontname_tokens_to_str(struct list *tokens, WCHAR *nameW)
 
 static BOOL font_apply_differentiation_rules(struct dwrite_font_data *font, WCHAR *familyW, WCHAR *faceW)
 {
+    static const WCHAR *stretchnames[] =
+    {
+        [DWRITE_FONT_STRETCH_ULTRA_CONDENSED] = L"Ultra Condensed",
+        [DWRITE_FONT_STRETCH_EXTRA_CONDENSED] = L"Extra Condensed",
+        [DWRITE_FONT_STRETCH_CONDENSED] = L"Condensed",
+        [DWRITE_FONT_STRETCH_SEMI_CONDENSED] = L"Semi Condensed",
+        [DWRITE_FONT_STRETCH_SEMI_EXPANDED] = L"Semi Expanded",
+        [DWRITE_FONT_STRETCH_EXPANDED] = L"Expanded",
+        [DWRITE_FONT_STRETCH_EXTRA_EXPANDED] = L"Extra Expanded",
+        [DWRITE_FONT_STRETCH_ULTRA_EXPANDED] = L"Ultra Expanded",
+    };
+
     struct name_token stretch_name, weight_name, style_name;
     WCHAR familynameW[255], facenameW[255], finalW[255];
     WCHAR weightW[32], stretchW[32], styleW[32];
@@ -4175,8 +4187,8 @@ static BOOL font_apply_differentiation_rules(struct dwrite_font_data *font, WCHA
     /* remove rightmost regular variant from face name */
     regular_ptr = facename_remove_regular_term(facenameW, len);
 
-    /* append face name to family name, FIXME check if face name is a substring of family name */
-    if (*facenameW)
+    /* Append face name to the family name, unless it already contains it as a substring. */
+    if (*facenameW && !StrStrIW(familynameW, facenameW))
     {
         wcscat(familynameW, L" ");
         wcscat(familynameW, facenameW);
@@ -4254,22 +4266,7 @@ static BOOL font_apply_differentiation_rules(struct dwrite_font_data *font, WCHA
         stretchW[0] = 0;
     /* use predefined stretch names */
     else
-    {
-        static const WCHAR *stretchnamesW[] =
-        {
-            NULL, /* DWRITE_FONT_STRETCH_UNDEFINED */
-            L"Ultra Condensed",
-            L"Extra Condensed",
-            L"Condensed",
-            L"Semi Condensed",
-            NULL, /* DWRITE_FONT_STRETCH_NORMAL */
-            L"Semi Expanded",
-            L"Expanded",
-            L"Extra Expanded",
-            L"Ultra Expanded"
-        };
-        wcscpy(stretchW, stretchnamesW[font->stretch]);
-    }
+        wcscpy(stretchW, stretchnames[font->stretch]);
 
     /* resolved style name */
     if (style_name.ptr)
@@ -7310,8 +7307,8 @@ static HRESULT WINAPI dwritefontresource_CreateFontFace(IDWriteFontResource *ifa
 
     TRACE("%p, %#x, %p, %u, %p.\n", iface, simulations, axis_values, num_values, fontface);
 
-    hr = IDWriteFactory7_CreateFontFaceReference(resource->factory, resource->file, resource->face_index,
-            simulations, axis_values, num_values, &reference);
+    hr = create_fontfacereference(resource->factory, resource->file, resource->face_index, simulations,
+            axis_values, num_values, &reference);
     if (SUCCEEDED(hr))
     {
         hr = IDWriteFontFaceReference1_CreateFontFace(reference, fontface);
@@ -7329,8 +7326,8 @@ static HRESULT WINAPI dwritefontresource_CreateFontFaceReference(IDWriteFontReso
 
     TRACE("%p, %#x, %p, %u, %p.\n", iface, simulations, axis_values, num_values, reference);
 
-    return IDWriteFactory7_CreateFontFaceReference(resource->factory, resource->file, resource->face_index,
-            simulations, axis_values, num_values, reference);
+    return create_fontfacereference(resource->factory, resource->file, resource->face_index, simulations,
+            axis_values, num_values, reference);
 }
 
 static const IDWriteFontResourceVtbl fontresourcevtbl =
@@ -7554,8 +7551,8 @@ static HRESULT WINAPI dwritefontset_GetFontFaceReference(IDWriteFontSet3 *iface,
     if (index >= set->count)
         return E_INVALIDARG;
 
-    return IDWriteFactory7_IDWriteFactory3_CreateFontFaceReference_1(set->factory, set->entries[index]->file,
-            set->entries[index]->face_index, set->entries[index]->simulations, reference);
+    return create_fontfacereference(set->factory, set->entries[index]->file, set->entries[index]->face_index,
+            set->entries[index]->simulations, NULL, 0, (IDWriteFontFaceReference1 **)reference);
 }
 
 static HRESULT WINAPI dwritefontset_FindFontFaceReference(IDWriteFontSet3 *iface,
